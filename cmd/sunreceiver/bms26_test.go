@@ -18,6 +18,7 @@ package main
 
 import (
 	"testing"
+	"time"
 
 	"github.com/galiy/sunReceiver/internal/bmscontract"
 )
@@ -82,5 +83,27 @@ func TestDecodeBms26Contract(t *testing.T) {
 func TestDecodeBms26ContractShort(t *testing.T) {
 	if _, ok := decodeBms26Contract([]byte{0, 1, 2}); ok {
 		t.Fatal("короткий буфер должен быть отвергнут")
+	}
+}
+
+func TestBms26CurrentFresh(t *testing.T) {
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	maxAge := time.Hour
+	cases := []struct {
+		name string
+		sn   bms26Snapshot
+		want bool
+	}{
+		{"source свежий", bms26Snapshot{SourceLastSeen: now.Add(-10 * time.Minute).Unix()}, true},
+		{"source граница", bms26Snapshot{SourceLastSeen: now.Add(-maxAge).Unix()}, true},
+		{"source устарел >1h", bms26Snapshot{SourceLastSeen: now.Add(-maxAge - time.Second).Unix()}, false},
+		{"без SourceLastSeen, timestamp свежий", bms26Snapshot{Timestamp: now.Add(-time.Minute).Format(time.RFC3339)}, true},
+		{"без SourceLastSeen, timestamp >1h", bms26Snapshot{Timestamp: now.Add(-2 * time.Hour).Format(time.RFC3339)}, false},
+		{"пустой снимок", bms26Snapshot{}, false},
+	}
+	for _, c := range cases {
+		if got := bms26CurrentFresh(c.sn, now, maxAge); got != c.want {
+			t.Errorf("%s: fresh=%v, want %v", c.name, got, c.want)
+		}
 	}
 }

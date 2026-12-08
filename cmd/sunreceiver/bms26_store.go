@@ -39,6 +39,34 @@ const (
 	// sunreceiver:ts:bms26:* (серии RedisTimeSeries).
 )
 
+// bms26CurrentMaxAge — предел «свежести» снимка в Redis current: поле, данные
+// которого не обновлялись дольше этого срока (нет в списке устройств либо
+// источник не присылал данные), удаляется из HASH, чтобы не висело вечно.
+const bms26CurrentMaxAge = time.Hour
+
+// bms26DataTime возвращает момент последнего обновления ДАННЫХ снимка: время
+// источника (SourceLastSeen), а при его отсутствии — время опроса (Timestamp).
+// ok=false — время не определить (битый/пустой снимок).
+func bms26DataTime(sn bms26Snapshot) (time.Time, bool) {
+	if sn.SourceLastSeen > 0 {
+		return time.Unix(sn.SourceLastSeen, 0), true
+	}
+	if ts, err := time.Parse(time.RFC3339, sn.Timestamp); err == nil {
+		return ts, true
+	}
+	return time.Time{}, false
+}
+
+// bms26CurrentFresh — снимок ещё не устарел для current (данные обновлялись не
+// позже чем maxAge назад). Неопределимое время считаем устаревшим.
+func bms26CurrentFresh(sn bms26Snapshot, now time.Time, maxAge time.Duration) bool {
+	t, ok := bms26DataTime(sn)
+	if !ok {
+		return false
+	}
+	return now.Sub(t) <= maxAge
+}
+
 // SaveBms26Current записывает текущие снимки BMS в HASH (поле = serial).
 func (s *redisStore) SaveBms26Current(cur map[string]string) error {
 	if len(cur) == 0 {
@@ -49,6 +77,42 @@ func (s *redisStore) SaveBms26Current(cur map[string]string) error {
 		vals = append(vals, k, v)
 	}
 	return s.rdb.HSet(s.ctx, redisBms26CurrentKey, vals...).Err()
+}
+
+// PruneBms26Current удаляет из HASH current поля serial, данные которых не
+// обновлялись дольше maxAge (и которых нет в keep — снимках, записанных текущим
+// опросом). Возвращает число удалённых полей.
+func (s *redisStore) PruneBms26Current(maxAge time.Duration, keep map[string]struct{}) (int, error) {
+	m, err := s.rdb.HGetAll(s.ctx, redisBms26CurrentKey).Result()
+	if err != nil {
+		return 0, fmt.Errorf("HGETALL %s: %w", redisBms26CurrentKey, err)
+	}
+	if len(m) == 0 {
+		return 0, nil
+	}
+	now := time.Now()
+	del := make([]string, 0, len(m))
+	for field, raw := range m {
+		if _, ok := keep[field]; ok {
+			continue
+		}
+		var sn bms26Snapshot
+		// Битый JSON: удаляем безусловно (нечитаемое поле бесполезно).
+		if json.Unmarshal([]byte(raw), &sn) != nil {
+			del = append(del, field)
+			continue
+		}
+		if !bms26CurrentFresh(sn, now, maxAge) {
+			del = append(del, field)
+		}
+	}
+	if len(del) == 0 {
+		return 0, nil
+	}
+	if err := s.rdb.HDel(s.ctx, redisBms26CurrentKey, del...).Err(); err != nil {
+		return 0, fmt.Errorf("HDEL %s: %w", redisBms26CurrentKey, err)
+	}
+	return len(del), nil
 }
 
 // SaveBms26Series кладёт мгновенную точку в ряд RedisTimeSeries (dedup по (serial, score)).

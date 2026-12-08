@@ -578,12 +578,17 @@ func runBms26Poll(store *redisStore, pg *pgStore, ctx context.Context) {
 			// заменяет предыдущий бакет новым до его финализации, и точка теряется.
 			saveBms26ClosedBuckets(pg, acc.closed(time.Now()))
 			snaps := poller.poll(ctx)
+			now := poller.now()
+			// current — детерминированно по одному снимку на serial (дубли R1).
+			// Снимки, данные которых не обновлялись дольше bms26CurrentMaxAge, в
+			// current не пишутся и удаляются PruneBms26Current (см. ниже).
+			cur := make(map[string]string, len(snaps))
 			if len(snaps) > 0 {
-				now := poller.now()
-				// current — детерминированно по одному снимку на serial (дубли R1).
 				curSnaps := bms26SelectCurrent(snaps)
-				cur := make(map[string]string, len(curSnaps))
 				for serial, sn := range curSnaps {
+					if !bms26CurrentFresh(sn, now, bms26CurrentMaxAge) {
+						continue
+					}
 					b, err := json.Marshal(sn)
 					if err != nil {
 						continue
@@ -652,6 +657,18 @@ func runBms26Poll(store *redisStore, pg *pgStore, ctx context.Context) {
 				if err := store.SaveBms26Current(cur); err != nil {
 					log.Printf("bms26 redis current: %v", err)
 				}
+			}
+			// Чистка current от устаревших BMS: удаляем поля, данные которых не
+			// обновлялись дольше bms26CurrentMaxAge и которых нет в текущем опросе
+			// (устройство пропало из списка / источник давно не присылает данные).
+			keep := make(map[string]struct{}, len(cur))
+			for serial := range cur {
+				keep[serial] = struct{}{}
+			}
+			if n, err := store.PruneBms26Current(bms26CurrentMaxAge, keep); err != nil {
+				log.Printf("bms26 redis current prune: %v", err)
+			} else if n > 0 {
+				log.Printf("bms26 redis current: удалено устаревших BMS: %d", n)
 			}
 		case <-ctx.Done():
 			return
