@@ -11,8 +11,10 @@ ANT BMS и EnBMS переехали в ПАК «Малина26» в **едины
 `POST /api/token {password}` → `Bearer` (переавторизация на 401).
 
 - `GET /api/bms/devices` → `[{type:"bms", id, gen, serial, base, bms_type, source,
-  framing, last_seen}]`. `bms_type` — `AntBMS-DSP` | `EnBMS-RS485` (нужен для трактовки
-  `alarm`); `serial` — наш ID (`BASE-NNNNN`).
+  framing, last_seen}]`. `bms_type` — `AntBMS-DSP` | `EnBMS-RS485` | `Growatt-Vektor` |
+  `PACE-RS232` | `PACE-MODBUS` | `PACE-RS485(AB)` | `PACE-PYLON` | `VOLTRONIC` |
+  `SCHNEIDER-ELECTRIC` (нужен для трактовки `alarm` и наличия MOS-ключей); `serial` —
+  наш ID (`BASE-NNNNN`).
 - `GET /api/bms/raw?id=<id>&gen=<gen>` → бинарный контракт **107 Б** (per slot);
   несовпадение `id+gen`/пустой слот → **404**.
 
@@ -135,16 +137,29 @@ balancer), `cells_mv[16]`, `temps_dc[8]`, `current_da` (разряд «+», за
    (`bmsDeviceFromBms26`, `kind="bms26"`), поэтому страница/JS переиспользованы;
    legacy ANT/EnBMS-ключи не подмешиваются (их пулеры удалены).
 2.5. **Тревоги/ошибки** (сделано): `alarm` (19 Б) трактуется по `bms_type`
-   (`bms26_alarm.go`); человекочитаемый список кладётся в `bms26Snapshot.alarms`
-   (Redis/PG, страница BMS) и группируется на странице по категориям.
+   (`bms26_alarm.go`); человекочитаемые списки кладутся в `bms26Snapshot.alarms`
+   (предупреждения), `.protections` (защиты) и `.malfunctions` (неисправности;
+   Redis/PG, страница BMS) и группируются на странице по категориям.
    - **EnBMS**: ячейки (4 бита/ячейку: HVwarn/OVprot/LVwarn/UVprot), датчики (4 бита),
      одиночные warn (биты 96..99), `Ext_Bit` Byte0..5 (Warn/Protect). По-ячеечные и
      по-датчиковые маски (`cell_*_mask`/`temp_*_mask`) подсвечивают проблемные ячейки
      (красная рамка — защита, оранжевая — предупреждение) и датчики.
+   - **PACE-RS232/MODBUS/RS485(AB)/PYLON**: общая раскладка — ячейки 0..63 и датчики
+     64..87 (по 4 бита, как у EnBMS), Warning 88..103 → alarms, Protection 104..119 →
+     protections, Fault 120..135 → malfunctions; по-ячеечные/по-датчиковые маски те же.
+   - **Growatt-Vektor**: warning-биты 0..13 (`0x0022`, LSB-first) → alarms; MOS/балансира
+     нет (блок ключей скрыт).
+   - **VOLTRONIC**: warning 88..95 → alarms, protection 104..135 → protections (только
+     документированные биты; reserved/PRES/BoostNRDY/CANID не показываются). MOS/балансира
+     нет (блок ключей скрыт).
+   - **SCHNEIDER-ELECTRIC**: алармов и MOS-ключей в протоколе нет (блок ключей скрыт).
    - **AntBMS**: коды MOS (charge/discharge/balancer); незнакомые коды не теряются
      (`code N`), нормальные состояния (balance 0/1/2/4, charge 0/1/4/15, discharge 0/1/11/15)
      авариями не считаются. `System log` — статусное слово, в тревоги не включается.
      По-ячеечных бит в alarm нет.
+   - **MOS-ключи**: `flags` b0/b1/b2 = charge/discharge/balancer (1 — включён). Для
+     типов без MOS (Growatt/SE/VOLTRONIC) блок «ключей и балансировки» не рисуется,
+     чтобы не показывать ложное «ВЫКЛ».
    - Показ на странице BMS (`#bmsAlarms`, `renderAlarms` — раскладка по категориям),
      плюс режим (`mode`), номинальная ёмкость (`rated_mah`), напряжение пакета из
      контракта (`total_cv`) и напряжение порта (`port_cv`) плашками. Появление тревоги

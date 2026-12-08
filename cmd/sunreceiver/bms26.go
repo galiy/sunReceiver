@@ -143,8 +143,9 @@ type bms26Snapshot struct {
 	TempProtMask  uint32    `json:"temp_prot_mask,omitempty"` // бит i: защита датчика i+1 (EnBMS)
 	Mode          int       `json:"mode"`                     // канонический код (0..5)
 	AlarmBytes    []int     `json:"alarm_bytes"`              // 19 Б битфилда (для трактовки по типу)
-	Alarms        []string  `json:"alarms,omitempty"`         // человекочитаемые тревоги (по bms_type)
-	Protections   []string  `json:"protections,omitempty"`    // защиты (по подтипу; EnBMS)
+	Alarms        []string  `json:"alarms,omitempty"`         // человекочитаемые предупреждения (по bms_type)
+	Protections   []string  `json:"protections,omitempty"`    // защиты (по подтипу; EnBMS/PACE/VOLTRONIC)
+	Malfunctions  []string  `json:"malfunctions,omitempty"`   // неисправности (PACE Fault 120..135)
 	// Производные по ячейкам (вычисляются, в контракте не хранятся).
 	MaxCellIdx int     `json:"max_cell_idx"`
 	MaxCellV   float64 `json:"max_cell_v"`
@@ -626,6 +627,10 @@ func runBms26Poll(store *redisStore, pg *pgStore, ctx context.Context) {
 						pollAlarms[sn.Serial][pr] = true
 						delete(pollWarn[sn.Serial], pr)
 					}
+					for _, mf := range sn.Malfunctions {
+						pollAlarms[sn.Serial][mf] = true
+						delete(pollWarn[sn.Serial], mf)
+					}
 				}
 				if pg != nil {
 					for serial, curAlarms := range pollAlarms {
@@ -737,6 +742,7 @@ func bmsDeviceFromBms26(sn bms26Snapshot) bmsDevice {
 		Mode:           bms26ModeName(sn.Mode),
 		Alarms:         sn.Alarms,
 		Protections:    sn.Protections,
+		Malfunctions:   sn.Malfunctions,
 	}
 	if ts, err := time.Parse(time.RFC3339, sn.Timestamp); err == nil {
 		d.Timestamp = ts.Unix()

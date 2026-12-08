@@ -90,15 +90,24 @@ function balancingCells(d){
 }
 
 function renderMos(d){
-  var ch={2:'Overvoltage protection',3:'Over current protection',5:'Total overpressure',6:'Battery overtemperature',7:'Power overtemperature',8:'Abnormal current',9:'Balanced line dropped',10:'Motherboard overtemperature',13:'Discharge tube abnormality'};
-  var di={2:'Over-discharge protection',3:'Over current protection',5:'Total undervoltage',6:'Battery overtemperature',7:'Power overtemperature',8:'Abnormal current',9:'Balanced line dropped',10:'Motherboard overtemperature',12:'Short circuit protection',13:'Discharge tube abnormality',14:'Start exception'};
-  var ba={0:'ВЫКЛ',1:'Exceeds limit',2:'Charge differential balance',3:'Balanced overtemperature',4:'Auto equalization',10:'Motherboard overtemperature'};
-  function pill(label,code,map){ var t=(code===1)?'ВКЛ':(map[code]||('code '+code)); var on=(code===1); return '<span class="mos'+(on?' on':'')+'">'+label+': '+t+'</span>'; }
-  var bc=Number(d.balancer)||0;
-  var bals=balancingCells(d); // аналогично EnBMS: перечисляем балансируемые ячейки
-  var balTxt=bals.length?bals.join(', '):(ba[bc]||('code '+bc));
-  document.getElementById('mosWrap').innerHTML=pill('Заряд',Number(d.charge_mos)||0,ch)+pill('Разряд',Number(d.discharge_mos)||0,di)
-    +'<span class="mos'+(bc!==0||bals.length?' on':'')+'">Балансировка: '+esc(balTxt)+'</span>';
+  var block=document.getElementById('bmsMosBlock');
+  var el=document.getElementById('mosWrap');
+  // Growatt-Vektor, SCHNEIDER-ELECTRIC и VOLTRONIC протокольно не отдают
+  // состояние MOS-ключей/балансира — не показываем ложное «ВЫКЛ».
+  var type=String(d.model||'');
+  if(type==='Growatt-Vektor'||type==='SCHNEIDER-ELECTRIC'||type==='VOLTRONIC'){
+    if(block) block.style.display='none';
+    if(el) el.innerHTML='';
+    return;
+  }
+  if(block) block.style.display='';
+  // flags контракта: b0 charge_mos, b1 discharge_mos, b2 balancer (1 = включён).
+  var ch=Number(d.charge_mos)||0, dis=Number(d.discharge_mos)||0, bal=Number(d.balancer)||0;
+  var bals=balancingCells(d); // балансируемые ячейки из balance_mask
+  function pill(label,on){ return '<span class="mos'+(on?' on':'')+'">'+label+': '+(on?'ВКЛ':'ВЫКЛ')+'</span>'; }
+  var balTxt=bals.length?bals.join(', '):(bal?'ВКЛ':'ВЫКЛ');
+  if(el) el.innerHTML=pill('Заряд',ch)+pill('Разряд',dis)
+    +'<span class="mos'+(bal!==0||bals.length?' on':'')+'">Балансировка: '+esc(balTxt)+'</span>';
 }
 
 // renderAlarms раскладывает человекочитаемые тревоги (типозависимые: EnBMS —
@@ -107,8 +116,9 @@ function renderAlarms(d){
   var box=document.getElementById('bmsAlarms'); if(!box) return;
   var a=d.alarms||[];
   var prot=d.protections||[];
+  var malf=d.malfunctions||[];
   var type='<div class="alarm-type">Тип: '+esc(d.model||'BMS')+'</div>';
-  if(!a.length && !prot.length){ box.innerHTML=type+'<span class="ok">Нет активных алармов</span>'; return; }
+  if(!a.length && !prot.length && !malf.length){ box.innerHTML=type+'<span class="ok">Нет активных алармов</span>'; return; }
   function txt(s){ return esc((typeof SR_descOf==='function')?SR_descOf(s,''):s); }
   function list(title, items){
     if(!items.length) return '';
@@ -125,7 +135,8 @@ function renderAlarms(d){
     ['System log',  function(s){ return s.indexOf('System log:')===0; }]
   ];
   var used={}, h=type;
-  h+=list('Защиты', prot); // защиты — по подтипу, отдельным блоком
+  h+=list('Защиты', prot);      // защиты — по подтипу, отдельным блоком
+  h+=list('Неисправности', malf); // неисправности (PACE Fault 120..135)
   for(var c=0;c<cats.length;c++){
     var items=[];
     for(var i=0;i<a.length;i++){ if(!used[i] && cats[c][1](a[i])){ items.push(a[i]); used[i]=1; } }

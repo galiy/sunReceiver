@@ -59,8 +59,9 @@ type bmsDevice struct {
 	BalanceMask  uint32   `json:"balance_mask,omitempty"`   // маска балансируемых ячеек (ANT, addr 132)
 	CycleAh      float64  `json:"cycle_ah,omitempty"`       // суммарная цикловая ёмкость, А·ч (ANT, addr 83)
 	Model        string   `json:"model,omitempty"`          // модель/протокол устройства (EnBMS BasicInfo)
-	Alarms       []string `json:"alarms,omitempty"`         // активные алармы (человекочитаемо)
+	Alarms       []string `json:"alarms,omitempty"`         // активные предупреждения (человекочитаемо)
 	Protections  []string `json:"protections,omitempty"`    // активные защиты (BMS26, по подтипу)
+	Malfunctions []string `json:"malfunctions,omitempty"`   // активные неисправности (BMS26/PACE Fault)
 	Mode         string   `json:"mode,omitempty"`           // режим работы BMS (EnBMS, TeleState 0x44)
 }
 

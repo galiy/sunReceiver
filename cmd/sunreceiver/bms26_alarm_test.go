@@ -63,8 +63,70 @@ func TestDecodeBms26AlarmsEn(t *testing.T) {
 }
 
 func TestDecodeBms26AlarmsDispatch(t *testing.T) {
-	if a, p := decodeBms26Alarms(bms26Snapshot{BmsType: "unknown", AlarmBytes: make([]int, 19)}); a != nil || p != nil {
+	if a, p, m := decodeBms26Alarms(bms26Snapshot{BmsType: "unknown", AlarmBytes: make([]int, 19)}); a != nil || p != nil || m != nil {
 		t.Fatal("неизвестный тип — без тревог")
+	}
+}
+
+func TestDecodeBms26AlarmsGrowatt(t *testing.T) {
+	a := make([]int, 19)
+	setBits(a, 0, 4, 0xF) // warning bits 0..3
+	alarms, prot, malf := decodeBms26Alarms(bms26Snapshot{BmsType: "Growatt-Vektor", AlarmBytes: a})
+	if len(alarms) != 4 || prot != nil || malf != nil {
+		t.Fatalf("growatt alarms=%v prot=%v malf=%v", alarms, prot, malf)
+	}
+}
+
+func TestDecodeBms26AlarmsPace(t *testing.T) {
+	sn := bms26Snapshot{CellCount: 2, TempCount: 1, BmsType: "PACE-MODBUS", AlarmBytes: make([]int, 19)}
+	setBits(sn.AlarmBytes, 0, 4, 1)            // ячейка1: HVwarn
+	setBits(sn.AlarmBytes, 4, 4, 2)            // ячейка2: OVprot
+	sn.AlarmBytes[(88)/8] |= 1 << uint(88%8)   // Warning W1
+	sn.AlarmBytes[(104)/8] |= 1 << uint(104%8) // Protection P1
+	sn.AlarmBytes[(120)/8] |= 1 << uint(120%8) // Fault F1
+	alarms, prot, malf := decodeBms26Alarms(sn)
+	has := func(list []string, want string) bool {
+		for _, s := range list {
+			if s == want {
+				return true
+			}
+		}
+		return false
+	}
+	if !has(alarms, "Ячейка 1: высокое напряжение (предупреждение)") {
+		t.Fatalf("pace alarms=%v", alarms)
+	}
+	if !has(prot, "Ячейка 2: защита от перенапряжения") {
+		t.Fatalf("pace prot=%v", prot)
+	}
+	if !has(malf, "неисправность MOSFET (F1)") {
+		t.Fatalf("pace malf=%v", malf)
+	}
+	w, p := bms26CellMasks(sn)
+	if w != 0x1 || p != 0x2 {
+		t.Fatalf("pace cell masks warn=%#x prot=%#x", w, p)
+	}
+}
+
+func TestDecodeBms26AlarmsVoltronic(t *testing.T) {
+	sn := bms26Snapshot{BmsType: "VOLTRONIC", AlarmBytes: make([]int, 19)}
+	sn.AlarmBytes[88/8] |= 1 << uint(88%8)   // W1
+	sn.AlarmBytes[131/8] |= 1 << uint(131%8) // P28 short_circuit
+	alarms, prot, malf := decodeBms26Alarms(sn)
+	if len(alarms) != 1 || alarms[0] != "перегрев батареи (W1)" {
+		t.Fatalf("voltronic alarms=%v", alarms)
+	}
+	if len(prot) != 1 || prot[0] != "короткое замыкание (P28)" {
+		t.Fatalf("voltronic prot=%v", prot)
+	}
+	if malf != nil {
+		t.Fatalf("voltronic malf=%v", malf)
+	}
+}
+
+func TestDecodeBms26AlarmsSE(t *testing.T) {
+	if a, p, m := decodeBms26Alarms(bms26Snapshot{BmsType: "SCHNEIDER-ELECTRIC", AlarmBytes: make([]int, 19)}); a != nil || p != nil || m != nil {
+		t.Fatalf("SE без алармов: %v %v %v", a, p, m)
 	}
 }
 
