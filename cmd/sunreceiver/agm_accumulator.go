@@ -136,7 +136,6 @@ func agmSourceInsert(pg *pgStore, source string, ts time.Time, vc map[string]flo
 func runAGMSourceAccumulator(source string, store *redisStore, pg *pgStore, ctx context.Context) {
 	query := agmSourceQuery(store, source)
 	log.Printf("agm %s: avg старт; период=%s, отсрочка=%s", source, avgStep, avgDelay)
-	backfillAGMSourceAccumulator(source, store, pg, query, time.Now())
 
 	var wg sync.WaitGroup
 	defer wg.Wait()
@@ -180,43 +179,4 @@ func runAGMSourceAccumulator(source string, store *redisStore, pg *pgStore, ctx 
 			end = end.Add(avgStep)
 		}
 	}
-}
-
-// backfillAGMSourceAccumulator конвертирует накопленное окно Redis в PG.
-func backfillAGMSourceAccumulator(source string, store *redisStore, pg *pgStore, query func(time.Time, time.Time) ([]agmSnapshot, error), now time.Time) {
-	if pg == nil {
-		return
-	}
-	end := floorToStep(now)
-	start := recentCutoff(now)
-	if !start.Before(end) {
-		return
-	}
-	snaps, err := query(start, end)
-	if err != nil {
-		log.Printf("agm %s acc backfill: %v", source, err)
-		return
-	}
-	groups := map[time.Time][]agmSnapshot{}
-	for _, sn := range snaps {
-		ts, perr := time.Parse(time.RFC3339Nano, sn.Timestamp)
-		if perr != nil || ts.Before(start) || !ts.Before(end) {
-			continue
-		}
-		bts := floorToStep(ts)
-		groups[bts] = append(groups[bts], sn)
-	}
-	var n int
-	for bts, bucket := range groups {
-		vc := averageAGM(bucket)
-		if len(vc) == 0 {
-			continue
-		}
-		if err := agmSourceInsert(pg, source, bts, vc); err != nil {
-			log.Printf("agm %s acc backfill %s: %v", source, bts.Format(time.RFC3339), err)
-			continue
-		}
-		n++
-	}
-	log.Printf("agm %s acc backfill: обработано %d 5-минутных бакетов", source, n)
 }

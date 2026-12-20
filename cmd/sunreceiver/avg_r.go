@@ -185,7 +185,7 @@ func (s *pgStore) ensureAvgSchema() error {
 	return nil
 }
 
-// ensureAvgPartitions создаёт партиции на месяцы −1…+2 для всех *_r (parent +
+// ensureAvgPartitions создаёт партиции на месяцы −3…+2 для всех *_r (parent +
 // дочерние). Вызывается при старте и каждые 12 ч (runAvgPartitionMaintenance).
 func (s *pgStore) ensureAvgPartitions() error {
 	var tables []string
@@ -197,10 +197,11 @@ func (s *pgStore) ensureAvgPartitions() error {
 		}
 	}
 	for _, t := range tables {
-		// Прошлый месяц (окно backfill/restore recentCutoff заходит в него),
-		// текущий и 2 вперёд (сервис может работать без перезапуска месяцами —
-		// горизонт поддерживается и в рантайме, см. runAvgPartitionMaintenance).
-		for off := -1; off <= 2; off++ {
+		// 3 назад (окно восстановления из Redis — 60 суток — регулярно заходит
+		// в позапрошлый месяц), текущий и 2 вперёд (сервис может работать без
+		// перезапуска месяцами — горизонт поддерживается и в рантайме, см.
+		// runAvgPartitionMaintenance).
+		for off := -3; off <= 2; off++ {
 			if _, err := s.pool.Exec(s.ctx,
 				"SELECT sunreceiver.ensure_month_partition($1::regclass, date_trunc('month', now()) + ($2 || ' month')::interval)",
 				t, fmt.Sprintf("%d", off)); err != nil {
@@ -219,7 +220,7 @@ func baseName(table string) string {
 }
 
 // runAvgPartitionMaintenance держит горизонт помесячных партиций *_r: создаёт
-// месяцы −1…+2 при старте и повторяет каждые 12 часов, чтобы границы
+// месяцы −3…+2 при старте и повторяет каждые 12 часов, чтобы границы
 // месяца не оставались без партиции (без cron/pg_partman).
 func runAvgPartitionMaintenance(pg *pgStore, ctx context.Context) {
 	if pg == nil {
@@ -285,6 +286,13 @@ func insertAvgRow(q pgExecer, ctx context.Context, sp *avgSpec, key string, ts t
 // insertAvgRowNoClobber — как insertAvgRow, но ON CONFLICT DO NOTHING: для миграции
 // истории (не затирает уже записанные новые точки).
 func insertAvgRowNoClobber(q pgExecer, ctx context.Context, sp *avgSpec, key string, ts time.Time, meta map[string]string, vc valuesContract) error {
+	_, err := insertAvgRowNoClobberCount(q, ctx, sp, key, ts, meta, vc)
+	return err
+}
+
+// insertAvgRowNoClobberCount — как insertAvgRowNoClobber, возвращает число
+// реально вставленных строк (0 при конфликте ON CONFLICT DO NOTHING).
+func insertAvgRowNoClobberCount(q pgExecer, ctx context.Context, sp *avgSpec, key string, ts time.Time, meta map[string]string, vc valuesContract) (int64, error) {
 	cols := []string{sp.key, "ts"}
 	args := []any{key, ts.UTC()}
 	for _, m := range sp.meta {
@@ -305,10 +313,11 @@ func insertAvgRowNoClobber(q pgExecer, ctx context.Context, sp *avgSpec, key str
 	}
 	sql := fmt.Sprintf("INSERT INTO %s (%s) VALUES (%s) ON CONFLICT (%s, ts) DO NOTHING",
 		sp.table, strings.Join(cols, ", "), strings.Join(ph, ", "), sp.key)
-	if _, err := q.Exec(ctx, sql, args...); err != nil {
-		return fmt.Errorf("pg insert %s %s: %w", sp.table, key, err)
+	tag, err := q.Exec(ctx, sql, args...)
+	if err != nil {
+		return 0, fmt.Errorf("pg insert %s %s: %w", sp.table, key, err)
 	}
-	return nil
+	return tag.RowsAffected(), nil
 }
 
 // selectAvgRows читает колоночные строки sp.table за [start,end] в deviceSnapshot

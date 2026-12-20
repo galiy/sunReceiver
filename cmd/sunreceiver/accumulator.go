@@ -146,7 +146,7 @@ func averageBucket(store *redisStore, pg *pgStore, start, end time.Time) {
 // readBucketWindow читает из Redis снимки за промежуток [start, end). Правый
 // конец исключительный (queryAllSeries(start, end−1с)): точка ровно на границе end
 // принадлежит СЛЕДУЮЩЕМУ бакету (floorToStep(end) == end) — согласовано с
-// группировкой backfillAccumulator и без двойного счёта (queryAllSeries сам
+// группировкой добора (aggregate_restore.go) и без двойного счёта (queryAllSeries сам
 // включителен с обоих концов). Читается объединённый ряд (инверторы + обособленные
 // DDS238/МАП/КЭС): общий ряд снят — см. queryAllSeries.
 func readBucketWindow(store *redisStore, start, end time.Time) ([]deviceSnapshot, error) {
@@ -156,7 +156,7 @@ func readBucketWindow(store *redisStore, start, end time.Time) ([]deviceSnapshot
 // insertAverageBucket группирует снимки по устройству (accBucketKeyOf: марка
 // инвертора + snapKey) и для каждого записывает одну усреднённую точку в PG
 // (ts = start). Общий для накопителя (averageBucket) и бэкенд-долива
-// (backfillAccumulator). Весь набор точек одного бакета пишется ОДНОЙ транзакцией
+// и добра (aggregate_restore.go). Весь набор точек одного бакета пишется ОДНОЙ транзакцией
 // с ограниченным retry (см. retryPg): либо все точки промежутка, либо ни одной —
 // кратковременный сбой PG не оставляет частично записанный бакет («дыру»).
 func insertAverageBucket(pg *pgStore, start time.Time, snaps []deviceSnapshot) {
@@ -221,43 +221,6 @@ func insertAverageBucket(pg *pgStore, start time.Time, snaps []deviceSnapshot) {
 	}, 3); err != nil {
 		log.Printf("acc pg %s: %v", start.Format(time.RFC3339), err)
 	}
-}
-
-// backfillAccumulator конвертирует уже накопленные в Redis данные (за последние
-// 2 календарных суток, окно удержания Redis) в 5-минутные усреднённые точки PG.
-// Вызывается однократно при старте, чтобы промежутки до текущего аккумулирования
-// не потерялись при переходе на новый режим. Читает ОДНИМ queryAllSeries за всё
-// окно (инверторы + обособленные DDS238/МАП/КЭС) и группирует снимки по
-// (accBucketKeyOf, 5-минутный промежуток) в памяти, вместо того чтобы ходить в
-// Redis по каждому 5-минутному бакету (~576 раз за 2 суток).
-func backfillAccumulator(store *redisStore, pg *pgStore, now time.Time, ctx context.Context) {
-	if pg == nil {
-		return
-	}
-	end := floorToStep(now)
-	start := recentCutoff(now)
-	if !start.Before(end) {
-		return
-	}
-	snaps, err := store.queryAllSeries(start, end)
-	if err != nil {
-		log.Printf("acc backfill: %v", err)
-		return
-	}
-	groups := groupForBackfill(snaps, start, end)
-	var n int
-	for k, bucketSnaps := range groups {
-		// Прерываемся по остановке сервиса между бакетами: backfill (~576 бакетов
-		// за 2 суток) не должен затягивать graceful shutdown (иначе systemd убивает
-		// процесс по TimeoutStopSec).
-		if ctx.Err() != nil {
-			log.Printf("acc backfill: прервано по остановке (обработано %d)", n)
-			return
-		}
-		insertAverageBucket(pg, k.bts, bucketSnaps)
-		n++
-	}
-	log.Printf("acc backfill: обработано %d 5-минутных бакетов", n)
 }
 
 // accBucketKey — ключ группировки backfill: (устройство, начало 5-минутного бакета).
@@ -325,7 +288,9 @@ func runAccumulator(store *redisStore, pg *pgStore, ctx context.Context) {
 		return
 	}
 	log.Printf("avg: старт; период=%s, отсрочка усреднения=%s, 12 промежутков в час", avgStep, avgDelay)
-	backfillAccumulator(store, pg, time.Now(), ctx)
+	// Стартовый добор пропущенных агрегатов из Redis выполняется централизованно
+	// (aggregate_restore.go) — независимо от включённых пулеров и с добором
+	// только отсутствующих в PG бакетов (без перезаписи существующих).
 
 	// bucketWg — запущенные, но ещё не завершённые averageBucket: при stop
 	// ждём их завершения, чтобы main закрыл пул PG только после последней записи.

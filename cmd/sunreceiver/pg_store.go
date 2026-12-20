@@ -20,8 +20,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -46,10 +48,52 @@ type pgStore struct {
 // горутины/соединения (каждый averageBucket — своя горутина).
 const pgStatementTimeout = "15s"
 
+// pgOpenRetryMin/Max — паузы между попытками подключения к PG при старте.
+// Если PostgreSQL ещё поднимается (например, после перезагрузки сервера),
+// сервис не остаётся без PG-хранилища навсегда: ждём его готовности с
+// нарастающей паузой. После успешного открытия пул pgxpool сам переподключается
+// при перезапуске PostgreSQL (используется на каждую операцию заново).
+const (
+	pgOpenRetryMin = time.Second
+	pgOpenRetryMax = 30 * time.Second
+)
+
+// pgErrRetryable — временная ли ошибка PostgreSQL: недоступность/перезапуск
+// сервера (SQLSTATE 08xxx/57Pxx), нехватка ресурсов (53xxx), транзакционные
+// конфликты/блокировки (40xxx) и ошибки «объект не в нужном состоянии» (55xxx).
+// Детерминированные ошибки схемы/прав (42xxx, 42601 и т.п.) не ретраятся.
+func pgErrRetryable(err error) bool {
+	if err == nil {
+		return false
+	}
+	var pe *pgconn.PgError
+	if errors.As(err, &pe) {
+		for _, p := range []string{"08", "53", "57", "40", "55"} {
+			if strings.HasPrefix(pe.Code, p) {
+				return true
+			}
+		}
+		return false
+	}
+	// Сетевые/IO-ошибки и таймауты (не PgError) — временные.
+	return true
+}
+
 // openPG открывает пул соединений PostgreSQL и применяет схему + миграцию.
-// ctx — контекст, на котором выполняются все операции пула (в shutdown — stopCtx,
-// чтобы in-flight PG-запросы отменялись, а не висели до серверного statement_timeout).
+// ctx — рабочий контекст операций пула (в shutdown — stopCtx, чтобы in-flight
+// PG-запросы отменялись, а не висели до серверного statement_timeout) и он же
+// используется для ожидания подключения (совместимая обёртка для тестов).
 func openPG(ctx context.Context, dsn string) (*pgStore, error) {
+	return openPGWithConnectCtx(ctx, ctx, dsn)
+}
+
+// openPGWithConnectCtx — как openPG, но контекст ожидания готовности PG
+// (connectCtx) отделён от рабочего контекста стора (opCtx): отмена connectCtx
+// после успешного подключения не должна отменять последующие операции PG.
+// Временные ошибки соединения/готовности PG (например, СУБД ещё стартует после
+// перезагрузки) ретраятся с нарастающей паузой до успеха или отмены connectCtx;
+// детерминированные ошибки схемы/прав сразу возвращаются как ошибка.
+func openPGWithConnectCtx(opCtx, connectCtx context.Context, dsn string) (*pgStore, error) {
 	ctxBg := context.Background()
 	cfg, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
@@ -63,21 +107,52 @@ func openPG(ctx context.Context, dsn string) (*pgStore, error) {
 	if err != nil {
 		return nil, fmt.Errorf("pg pool: %w", err)
 	}
-	// Ограничение по времени на Ping: мёртвый/фильтруемый хост не должен
-	// блокировать старт на время TCP-ретрансмитов (~2 мин).
-	pingCtx, cancel := context.WithTimeout(ctxBg, 5*time.Second)
-	err = pool.Ping(pingCtx)
-	cancel()
-	if err != nil {
-		pool.Close()
-		return nil, fmt.Errorf("pg ping: %w", err)
+	// На время подключения/инициализации схемы контекст стора — connectCtx,
+	// чтобы ожидание и ensureSchema прерывались сигналом/таймаутом.
+	s := &pgStore{pool: pool, ctx: connectCtx}
+	delay := pgOpenRetryMin
+	for attempt := 1; ; attempt++ {
+		if cerr := connectCtx.Err(); cerr != nil {
+			pool.Close()
+			return nil, cerr
+		}
+		// Ограничение по времени на Ping: мёртвый/фильтруемый хост не должен
+		// блокировать попытку на время TCP-ретрансмитов (~2 мин).
+		pingCtx, cancel := context.WithTimeout(connectCtx, 5*time.Second)
+		err = pool.Ping(pingCtx)
+		cancel()
+		if err == nil {
+			err = s.ensureSchema()
+		}
+		if err == nil {
+			s.ctx = opCtx
+			if attempt > 1 {
+				log.Printf("pg: соединение установлено (попытка %d)", attempt)
+			}
+			return s, nil
+		}
+		if cerr := connectCtx.Err(); cerr != nil {
+			pool.Close()
+			return nil, cerr
+		}
+		if !pgErrRetryable(err) {
+			pool.Close()
+			return nil, err
+		}
+		log.Printf("pg: попытка подключения %d: %v — повтор через %s", attempt, err, delay)
+		t := time.NewTimer(delay)
+		select {
+		case <-connectCtx.Done():
+			t.Stop()
+			pool.Close()
+			return nil, connectCtx.Err()
+		case <-t.C:
+		}
+		delay *= 2
+		if delay > pgOpenRetryMax {
+			delay = pgOpenRetryMax
+		}
 	}
-	s := &pgStore{pool: pool, ctx: ctx}
-	if err := s.ensureSchema(); err != nil {
-		pool.Close()
-		return nil, err
-	}
-	return s, nil
 }
 
 // ensureSchema создаёт схему и таблицу усреднённых точек (идемпотентно).
@@ -143,8 +218,24 @@ var pgRetryBackoff = [...]time.Duration{100 * time.Millisecond, 500 * time.Milli
 // одноразовая горутина бакета не переписывается позже, поэтому одиночный сбой PG
 // должен быть пережит повторной попыткой.
 func retryPg(fn func() error, attempts int) error {
+	return retryPgWithCtx(context.Background(), fn, attempts, true)
+}
+
+func retryPgCtx(ctx context.Context, fn func() error, attempts int) error {
+	return retryPgWithCtx(ctx, fn, attempts, false)
+}
+
+// pgWriteFailed — была ошибка транзакционной записи в PG (нужен добор
+// пропущенных агрегатов из Redis); поднимается retryPg и сбрасывается
+// супервизором восстановления.
+var pgWriteFailed atomic.Bool
+
+func retryPgWithCtx(ctx context.Context, fn func() error, attempts int, markWriteFailure bool) error {
 	var err error
 	for i := 0; i < attempts; i++ {
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if err = fn(); err == nil {
 			return nil
 		}
@@ -155,7 +246,20 @@ func retryPg(fn func() error, attempts int) error {
 		if idx >= len(pgRetryBackoff) {
 			idx = len(pgRetryBackoff) - 1
 		}
-		time.Sleep(pgRetryBackoff[idx])
+		if ctx != nil && ctx.Done() != nil {
+			t := time.NewTimer(pgRetryBackoff[idx])
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				return ctx.Err()
+			case <-t.C:
+			}
+		} else {
+			time.Sleep(pgRetryBackoff[idx])
+		}
+	}
+	if err != nil && markWriteFailure {
+		pgWriteFailed.Store(true)
 	}
 	return err
 }

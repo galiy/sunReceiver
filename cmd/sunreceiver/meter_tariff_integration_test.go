@@ -27,7 +27,10 @@ func TestMeterTariffPGIntegration(t *testing.T) {
 	if os.Getenv("METER_PG_TEST") == "" {
 		t.Skip("METER_PG_TEST not set")
 	}
-	pgc, err := openPG(context.Background(), "postgres://localhost:5432/sunreceiver?sslmode=disable")
+	opCtx := context.Background()
+	pctx, pcancel := context.WithTimeout(opCtx, 10*time.Second)
+	pgc, err := openPGWithConnectCtx(opCtx, pctx, "postgres://localhost:5432/sunreceiver?sslmode=disable")
+	pcancel()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,7 +94,10 @@ func TestMeterTariffBoundaryZeroAtomic(t *testing.T) {
 	if os.Getenv("METER_PG_TEST") == "" {
 		t.Skip("METER_PG_TEST not set")
 	}
-	pgc, err := openPG(context.Background(), "postgres://localhost:5432/sunreceiver?sslmode=disable")
+	opCtx := context.Background()
+	pctx, pcancel := context.WithTimeout(opCtx, 10*time.Second)
+	pgc, err := openPGWithConnectCtx(opCtx, pctx, "postgres://localhost:5432/sunreceiver?sslmode=disable")
+	pcancel()
 	if err != nil {
 		t.Fatal(err)
 	}

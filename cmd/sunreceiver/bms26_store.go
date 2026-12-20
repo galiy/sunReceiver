@@ -406,20 +406,30 @@ func bms26ScalarVC(sn bms26Snapshot) valuesContract {
 }
 
 // insertBms26AveragedExecNoClobber — как insertBms26AveragedExec, но ON CONFLICT
-// DO NOTHING (для миграции истории: не затирает новые точки).
+// DO NOTHING (для миграции истории и восстановления: не затирает новые точки).
 func insertBms26AveragedExecNoClobber(q pgExecer, ctx context.Context, name string, ts time.Time, sn bms26Snapshot) error {
+	_, err := insertBms26AveragedExecNoClobberCount(q, ctx, name, ts, sn)
+	return err
+}
+
+// insertBms26AveragedExecNoClobberCount возвращает 1, если родительская строка
+// реально вставлена, 0 при конфликте; дочерние массивы дозаполняются всегда.
+func insertBms26AveragedExecNoClobberCount(q pgExecer, ctx context.Context, name string, ts time.Time, sn bms26Snapshot) (int64, error) {
 	sp := avgSpecByTable(bms26AvgTable)
 	meta := map[string]string{"base": sn.Base, "serial": sn.Serial, "bms_type": sn.BmsType, "device_name": sn.DeviceName}
-	if err := insertAvgRowNoClobber(q, ctx, sp, name, ts, meta, bms26ScalarVC(sn)); err != nil {
-		return err
+	n, err := insertAvgRowNoClobberCount(q, ctx, sp, name, ts, meta, bms26ScalarVC(sn))
+	if err != nil {
+		return 0, err
 	}
+	// Дочерние таблицы тоже ON CONFLICT DO NOTHING: дозаполняют отсутствующие
+	// элементы и не трогают уже записанные (в т.ч. при существующем родителе).
 	if err := insertBms26ChildNoClobber(q, ctx, sp.table+"_cells", name, ts, floatVals(sn.CellsV)); err != nil {
-		return err
+		return n, err
 	}
 	if err := insertBms26ChildNoClobber(q, ctx, sp.table+"_temps", name, ts, floatVals(sn.TemperaturesC)); err != nil {
-		return err
+		return n, err
 	}
-	return insertBms26ChildNoClobber(q, ctx, sp.table+"_alarm", name, ts, intVals(sn.AlarmBytes))
+	return n, insertBms26ChildNoClobber(q, ctx, sp.table+"_alarm", name, ts, intVals(sn.AlarmBytes))
 }
 
 func insertBms26ChildNoClobber(q pgExecer, ctx context.Context, table, name string, ts time.Time, vals []any) error {
@@ -500,6 +510,118 @@ func (s *redisStore) QueryBms26SeriesAgg(serial string, start, end time.Time, bu
 		return nil, err
 	}
 	return assembleBms26Series(series), nil
+}
+
+// QueryBms26SeriesBackfill читает окно RedisTimeSeries для добра 5-минутных
+// средних BMS26 БЕЗ выгрузки сырья: три серверных TS.MRANGE (avg — усредняемые
+// величины, last — последние/метаданные, max — битфилды/аварии; точный OR
+// битфилдов RT не умеет, max — приближение только для отсутствующих точек PG).
+func (s *redisStore) QueryBms26SeriesBackfill(start, end time.Time) ([]bms26Snapshot, error) {
+	return s.QueryBms26SeriesBackfillFor("", start, end)
+}
+
+// QueryBms26SeriesBackfillFor — как QueryBms26SeriesBackfill, но с опциональным
+// фильтром по одной BMS (serial; пусто — все BMS).
+func (s *redisStore) QueryBms26SeriesBackfillFor(serial string, start, end time.Time) ([]bms26Snapshot, error) {
+	if start.After(end) {
+		return nil, errors.New("start after end")
+	}
+	bucket := int64(avgStep / time.Millisecond)
+	filters := []string{"kind=bms26"}
+	if serial != "" {
+		filters = append(filters, "device="+serial)
+	}
+	avgSeries, err := s.tsMRangeAgg(start, end, "avg", bucket, filters...)
+	if err != nil {
+		return nil, err
+	}
+	lastSeries, err := s.tsMRangeAgg(start, end, "last", bucket, filters...)
+	if err != nil {
+		return nil, err
+	}
+	maxSeries, err := s.tsMRangeAgg(start, end, "max", bucket, filters...)
+	if err != nil {
+		return nil, err
+	}
+	return mergeBms26Backfill(avgSeries, lastSeries, maxSeries), nil
+}
+
+// bms26AvgBackfillTag — теги, которые в in-memory аккумуляторе BMS26 усредняются
+// (при доборе берутся из серверной агрегации avg).
+func bms26AvgBackfillTag(tag string) bool {
+	if _, ok := tagIndex(tag, "cell_"); ok {
+		return true
+	}
+	if _, ok := tagIndex(tag, "temp_"); ok {
+		return true
+	}
+	switch tag {
+	case "current_a", "power_w", "soc", "soh", "remaining_ah", "total_voltage_v", "port_voltage_v":
+		return true
+	}
+	return false
+}
+
+// bms26MaxBackfillTag — OR-поля аккумулятора BMS26 (при доборе — max-приближение).
+func bms26MaxBackfillTag(tag string) bool {
+	if _, ok := tagIndex(tag, "alarm_"); ok {
+		return true
+	}
+	switch tag {
+	case "flags", "balance_mask", "cell_warn_mask", "cell_prot_mask", "temp_warn_mask", "temp_prot_mask":
+		return true
+	}
+	return false
+}
+
+// mergeBms26Backfill собирает 5-минутные снимки BMS26 из трёх агрегированных
+// выборок RT: last — метаданные и «последние» поля, avg — средние величины
+// (перезаписывает только фактически присутствующие теги), max — OR-поля
+// (флаги, маски, байты аварий; приближение для отсутствующих точек PG).
+func mergeBms26Backfill(avgSeries, lastSeries, maxSeries []tsSeries) []bms26Snapshot {
+	type bkey struct {
+		serial string
+		ts     int64
+	}
+	byKey := map[bkey]*bms26Snapshot{}
+	ensure := func(serial, name string, ts int64) *bms26Snapshot {
+		k := bkey{serial, ts}
+		sn := byKey[k]
+		if sn == nil {
+			sn = &bms26Snapshot{Serial: serial, DeviceName: name, Timestamp: time.UnixMilli(ts).Format(time.RFC3339)}
+			byKey[k] = sn
+		} else if sn.DeviceName == "" && name != "" {
+			sn.DeviceName = name
+		}
+		return sn
+	}
+	apply := func(series []tsSeries, keep func(tag string) bool) {
+		for _, ser := range series {
+			serial := tsLabelUnescape(ser.Labels["device"])
+			name := tsLabelUnescape(ser.Labels["name"])
+			tag := tsLabelUnescape(ser.Labels["tag"])
+			if keep != nil && !keep(tag) {
+				continue
+			}
+			for _, p := range ser.Points {
+				assignBms26Tag(ensure(serial, name, p.TS), tag, p.V)
+			}
+		}
+	}
+	apply(lastSeries, nil)
+	apply(avgSeries, bms26AvgBackfillTag)
+	apply(maxSeries, bms26MaxBackfillTag)
+	out := make([]bms26Snapshot, 0, len(byKey))
+	for _, sn := range byKey {
+		out = append(out, *sn)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Timestamp != out[j].Timestamp {
+			return out[i].Timestamp < out[j].Timestamp
+		}
+		return out[i].Serial < out[j].Serial
+	})
+	return out
 }
 
 // assembleBms26Series собирает bms26Snapshot из per-tag серий BMS (скаляры +

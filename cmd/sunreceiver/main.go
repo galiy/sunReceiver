@@ -24,11 +24,13 @@ import (
 	"log"
 	"math"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -1078,13 +1080,28 @@ func main() {
 	// с закрытыми пулами.
 	var bgWg sync.WaitGroup
 	var pg *pgStore
+	var connectCtx context.Context
 	if pgDSN != "" {
-		pg, err = openPG(stopCtx, pgDSN)
+		// Контекст ожидания готовности PG: сигнал SIGINT/SIGTERM прерывает ретраи
+		// подключения (waitForQuit ещё не запущен). Рабочий контекст стора —
+		// stopCtx, отмена connectCtx после подключения его не затрагивает.
+		var stopConnect context.CancelFunc
+		connectCtx, stopConnect = signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		defer stopConnect()
+		pg, err = openPGWithConnectCtx(stopCtx, connectCtx, pgDSN)
 		if err != nil {
+			if connectCtx.Err() != nil {
+				log.Println("shutting down")
+				return
+			}
 			log.Printf("pg: %v (persistent-хранилище отключено)", err)
 		} else {
 			defer pg.Close()
 			log.Printf("pg: persistent-хранилище подключено (5-минутные усреднённые точки)")
+			if connectCtx.Err() != nil {
+				log.Println("shutting down")
+				return
+			}
 			// Режим миграции средних (этап 5) — запускается с dev-ПК, выходит без
 			// старта пулеров: `--migrate-avg`.
 			if argPresent("--migrate-avg") {
@@ -1150,6 +1167,20 @@ func main() {
 		}
 	} else {
 		log.Printf("pg: отключено (флаг -pg пустой); работаем только через Redis")
+	}
+	if connectCtx != nil && connectCtx.Err() != nil {
+		log.Println("shutting down")
+		return
+	}
+
+	// Добор пропущенных агрегатов PG из сырья Redis (старт + после восстановления
+	// связи с PG) — независимо от того, какие пулеры включены в конфиге.
+	if pg != nil {
+		bgWg.Add(1)
+		go func() {
+			defer bgWg.Done()
+			runAggregateRestoreSupervisor(store, pg, stopCtx)
+		}()
 	}
 
 	// Фоновые процессы: усреднение данных за 5 минут в PG и очистка старых
@@ -1351,7 +1382,15 @@ func main() {
 	quit := make(chan struct{}, 1)
 	runTray(quit)
 
-	<-waitForQuit(quit)
+	quitCh := waitForQuit(quit)
+	if connectCtx != nil {
+		select {
+		case <-quitCh:
+		case <-connectCtx.Done():
+		}
+	} else {
+		<-quitCh
+	}
 	log.Println("shutting down")
 	// Отмена stopCtx: циклы фоновых горутин завершаются, a in-flight сетевые
 	// опросы (dial/read/HTTP) прерываются немедленно — graceful-shutdown не

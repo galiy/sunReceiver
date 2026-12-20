@@ -87,7 +87,6 @@ func runDts017Accumulator(store *redisStore, pg *pgStore, name string, ctx conte
 		return
 	}
 	log.Printf("dts017m: avg старт; период=%s, отсрочка=%s, 5-минутные промежутки", avgStep, avgDelay)
-	backfillDts017Accumulator(store, pg, name, time.Now())
 
 	var wg sync.WaitGroup
 	defer wg.Wait()
@@ -133,52 +132,4 @@ func runDts017Accumulator(store *redisStore, pg *pgStore, name string, ctx conte
 			end = end.Add(avgStep)
 		}
 	}
-}
-
-// backfillDts017Accumulator конвертирует уже накопленные в Redis снимки (окно
-// удержания) в 5-минутные точки PG, чтобы промежутки до старта не потерялись.
-func backfillDts017Accumulator(store *redisStore, pg *pgStore, name string, now time.Time) {
-	if pg == nil {
-		return
-	}
-	end := floorToStep(now)
-	start := recentCutoff(now)
-	if !start.Before(end) {
-		return
-	}
-	// Добор — серверной агрегацией по 5-минутным бакетам (avg/last), а не
-	// сырьём: сырьё за окно удержания блокировало Redis на секунды.
-	snaps, err := store.QueryDts017SeriesBackfill(start, end)
-	if err != nil {
-		log.Printf("dts017m acc backfill: %v", err)
-		return
-	}
-	if len(snaps) == 0 {
-		return
-	}
-	groups := map[time.Time][]dts017Snapshot{}
-	for _, sn := range snaps {
-		ts, perr := time.Parse(time.RFC3339, sn.Timestamp)
-		if perr != nil {
-			continue
-		}
-		if ts.Before(start) || !ts.Before(end) {
-			continue
-		}
-		bts := floorToStep(ts)
-		groups[bts] = append(groups[bts], sn)
-	}
-	var n int
-	for bts, bucket := range groups {
-		vc := averageDts017(bucket)
-		if len(vc) == 0 {
-			continue
-		}
-		if err := pg.InsertDts017Average(name, bts, vc); err != nil {
-			log.Printf("dts017m acc backfill %s: %v", bts.Format(time.RFC3339), err)
-			continue
-		}
-		n++
-	}
-	log.Printf("dts017m acc backfill: обработано %d 5-минутных бакетов", n)
 }
